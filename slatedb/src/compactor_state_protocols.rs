@@ -150,6 +150,14 @@ impl CompactorStateWriter {
         let dirty_manifest = manifest.prepare_dirty()?;
         let dirty_compactions = loop {
             let mut dirty_compactions = compactions.prepare_dirty()?;
+            // Fencing already persisted an empty snapshot or a single finished job.
+            // Keep the recovery write when a worker can change an active job.
+            if dirty_compactions.value.iter().nth(1).is_none()
+                && dirty_compactions.value.iter_active().next().is_none()
+            {
+                break dirty_compactions;
+            }
+
             // Reset unclaimed scheduled compactions back to submitted on restart.
             // Scheduled compactions have no worker yet, so they always reset.
             // Stale Running compactions are left alone here: reclaim_stale_workers
@@ -416,6 +424,9 @@ mod tests {
         let manifest_result = first_writer.manifest.refresh().await;
         assert!(matches!(manifest_result, Err(SlateDBError::Fenced)));
 
+        let write_result = first_writer.write_compactions_safely().await;
+        assert!(matches!(write_result, Err(SlateDBError::Fenced)));
+
         let compactions_result = first_writer.compactions.refresh().await;
         assert!(matches!(compactions_result, Err(SlateDBError::Fenced)));
     }
@@ -466,8 +477,12 @@ mod tests {
         assert_eq!(view_compaction.spec(), &spec);
     }
 
+    #[rstest::rstest]
+    #[case(0, 1)]
+    #[case(1, 1)]
+    #[case(2, 2)]
     #[tokio::test]
-    async fn test_fence_syncs_compactor_epochs() {
+    async fn test_fence_syncs_compactor_epochs(#[case] finished: u64, #[case] startup_writes: u64) {
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let manifest_store = Arc::new(ManifestStore::new(
             &Path::from(ROOT),
@@ -495,9 +510,19 @@ mod tests {
         dirty_manifest.value.compactor_epoch = 8;
         stored_manifest.update(dirty_manifest).await.unwrap();
 
-        StoredCompactions::create(compactions_store.clone(), 7)
+        let mut stored_compactions = StoredCompactions::create(compactions_store.clone(), 7)
             .await
             .unwrap();
+        if finished > 0 {
+            let mut dirty = stored_compactions.prepare_dirty().unwrap();
+            for id in 1..=finished {
+                dirty.value.insert(
+                    Compaction::new(Ulid::from_parts(id, 0), CompactionSpec::new(vec![], 0))
+                        .with_status(CompactionStatus::Completed),
+                );
+            }
+            stored_compactions.update(dirty).await.unwrap();
+        }
 
         let options = CompactorOptions::default();
         let rand = Arc::new(DbRand::new(7));
@@ -520,6 +545,12 @@ mod tests {
             manifest.manifest.compactor_epoch,
             compactions.compactions.compactor_epoch
         );
+        assert_eq!(compactions.id(), stored_compactions.id() + startup_writes);
+        let mut recent = compactions.recent_compactions();
+        if finished > 0 {
+            assert_eq!(recent.next().unwrap().id(), Ulid::from_parts(finished, 0));
+        }
+        assert!(recent.next().is_none());
     }
 
     #[tokio::test]
@@ -576,7 +607,7 @@ mod tests {
 
         let writer = CompactorStateWriter::new(
             manifest_store,
-            compactions_store,
+            compactions_store.clone(),
             system_clock,
             &options,
             rand,
@@ -603,6 +634,9 @@ mod tests {
         );
         assert!(!compactions.contains(&failed_old_id));
         assert!(compactions.contains(&completed_old_id));
+        let persisted = compactions_store.read_latest_compactions().await.unwrap();
+        assert_eq!(persisted.id(), stored_compactions.id() + 2);
+        assert_eq!(&persisted.compactions, compactions);
     }
 
     #[tokio::test]
@@ -879,14 +913,17 @@ mod tests {
             .unwrap()
             .id;
 
-        // Simulate an external writer racing and creating the next version.
+        // Submit a job after the coordinator starts to force a version conflict.
+        let submitted_id = Ulid::from_parts(10, 0);
         let mut external = StoredCompactions::load(compactions_store.clone())
             .await
             .unwrap();
-        external
-            .update(external.prepare_dirty().unwrap())
-            .await
-            .unwrap();
+        let mut dirty = external.prepare_dirty().unwrap();
+        dirty.value.insert(Compaction::new(
+            submitted_id,
+            CompactionSpec::new(vec![], 0),
+        ));
+        external.update(dirty).await.unwrap();
 
         let conflicting_id = compactions_store
             .read_latest_compactions()
@@ -898,12 +935,12 @@ mod tests {
         // This should retry on conflict and succeed with a new version.
         writer.write_compactions_safely().await.unwrap();
 
-        let final_id = compactions_store
-            .read_latest_compactions()
-            .await
-            .unwrap()
-            .id;
-        assert_eq!(final_id, start_id + 2);
+        let persisted = compactions_store.read_latest_compactions().await.unwrap();
+        assert_eq!(persisted.id(), start_id + 2);
+        assert_eq!(
+            persisted.compactions.get(&submitted_id).unwrap().status(),
+            CompactionStatus::Submitted
+        );
     }
 
     #[tokio::test]
