@@ -488,9 +488,10 @@ impl WalTableStore {
     /// scans the entire WAL id space.
     ///
     /// Two phases:
-    ///   1. Parallel exponential probe at offsets `2^0, 2^1, ..., 2^k` from
-    ///      `start_after`. One RTT per round of 8 exponents. Brackets the
-    ///      frontier between two adjacent powers of two.
+    ///   1. Probe offsets `2^0, 2^1, ..., 2^k` from `start_after` in parallel rounds.
+    ///      Probe the first two offsets together, then the next six if both exist.
+    ///      Use rounds of eight after that. This brackets the frontier between adjacent powers
+    ///      of two.
     ///   2. Sequential binary search inside the bracketed range to find the
     ///      exact frontier.
     ///
@@ -505,6 +506,7 @@ impl WalTableStore {
             Err(SlateDBError::from(std::io::Error::other("oops")))
         });
 
+        const FIRST_ROUND_SIZE: u32 = 2;
         const ROUND_SIZE: u32 = 8;
         const MAX_EXP: u32 = 48;
 
@@ -516,7 +518,11 @@ impl WalTableStore {
             if next_exp >= MAX_EXP {
                 return Err(SlateDBError::InvalidDBState);
             }
-            let end_exp = (next_exp + ROUND_SIZE).min(MAX_EXP);
+            let end_exp = match next_exp {
+                0 => FIRST_ROUND_SIZE,
+                FIRST_ROUND_SIZE => ROUND_SIZE,
+                _ => (next_exp + ROUND_SIZE).min(MAX_EXP),
+            };
             let exps: Vec<u32> = (next_exp..end_exp).collect();
             let probes = exps.iter().map(|&exp| {
                 let offset = 1u64 << exp;
@@ -832,11 +838,38 @@ mod tests {
             Err(SlateDBError::Fenced)
         ));
     }
+
+    #[rstest]
+    #[tokio::test]
+    async fn uses_two_head_requests_for_a_short_wal_tail(#[values(0, 1)] n_above: u64) {
+        let observed = Arc::new(FlakyObjectStore::new(Arc::new(InMemory::new()), 0));
+        let store = WalTableStore::new(
+            observed.clone(),
+            SsTableFormat::default(),
+            Path::from("probe-wal-store"),
+            TableStoreKind::Main,
+        );
+        let start_after = 100;
+        for wal_id in start_after..=start_after + n_above {
+            store.write_wal_fence(wal_id.into()).await.unwrap();
+        }
+
+        assert_eq!(
+            store
+                .last_seen_wal_id(start_after.into())
+                .await
+                .unwrap()
+                .value(),
+            start_after + n_above
+        );
+        assert_eq!(observed.head_attempts(), 2);
+    }
+
     #[rstest]
     #[tokio::test]
     async fn finds_last_seen_wal_id(
         #[values(0, 100)] start_after: u64,
-        #[values(0, 1, 5, 7, 8, 9, 16, 127, 128, 129, 200, 255, 256, 257)] n_above: u64,
+        #[values(0, 1, 2, 5, 7, 8, 9, 16, 127, 128, 129, 200, 255, 256, 257)] n_above: u64,
     ) {
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let store = WalTableStore::new(
