@@ -913,11 +913,14 @@ impl<P: Into<Path>> DbBuilder<P> {
         task_executor.monitor_on(&tokio_handle)?;
 
         let recovery: Result<(), SlateDBError> = async {
-            inner.replay_wal(replay_iterator).await?;
+            let wal_coverage = inner.replay_wal(replay_iterator).await?;
             if let Some(cached_obj_store) = cached_object_store {
                 inner
                     .preload_cache(&cached_obj_store, &path_resolver)
                     .await?;
+            }
+            if let Some(coverage) = wal_coverage {
+                let _ = inner.replayed_wal_coverage.set(coverage);
             }
             Ok(())
         }

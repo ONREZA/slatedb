@@ -821,7 +821,17 @@ impl ManifestWriterHandler {
     }
 
     async fn write_current_manifest(&mut self) -> Result<(), SlateDBError> {
-        let dirty = self.prepare_local_manifest_for_write(None)?;
+        let mut dirty = self.prepare_local_manifest_for_write(None)?;
+        let core = &mut dirty.value.core;
+        if let Some(coverage) = self.db.replayed_wal_coverage.get() {
+            if core.last_l0_seq >= coverage.last_l0_seq
+                && coverage.through_wal_id < core.next_wal_sst_id
+            {
+                // Use the startup proof, not the current WAL writer status. The writer may
+                // have appended new entries that are durable only in the WAL.
+                core.replay_after_wal_id = core.replay_after_wal_id.max(coverage.through_wal_id);
+            }
+        }
         self.manifest.update(dirty.clone()).await?;
         self.db.status_manager.report_manifest(dirty.into());
         Ok(())

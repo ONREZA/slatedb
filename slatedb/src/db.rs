@@ -25,7 +25,7 @@ pub use crate::db_status::{DbStatus, SegmentPrefix};
 use crate::db_cache::CacheTarget;
 use std::fmt;
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 use fail_parallel::{fail_point, FailPointRegistry};
@@ -85,6 +85,11 @@ pub use builder::DbReaderBuilder;
 
 pub(crate) mod builder;
 
+pub(crate) struct ReplayedWalCoverage {
+    pub(crate) through_wal_id: u64,
+    pub(crate) last_l0_seq: u64,
+}
+
 pub(crate) struct DbInner {
     pub(crate) state: Arc<RwLock<DbState>>,
     pub(crate) settings: Settings,
@@ -111,6 +116,8 @@ pub(crate) struct DbInner {
     /// the batch write task.
     pub(crate) wal_observer: DbWalObserver,
     pub(crate) wal_enabled: bool,
+    /// WAL files read at startup whose rows were already covered by the persisted L0 sequence.
+    pub(crate) replayed_wal_coverage: OnceLock<ReplayedWalCoverage>,
     /// [`txn_manager`] tracks all the live transactions and related metadata.
     pub(crate) txn_manager: Arc<TransactionManager>,
     pub(crate) snapshot_manager: Arc<SnapshotManager>,
@@ -183,6 +190,7 @@ impl DbInner {
             memtable_flusher,
             oracle,
             wal_enabled,
+            replayed_wal_coverage: OnceLock::new(),
             table_store,
             wal_observer,
             write_notifier,
@@ -450,20 +458,15 @@ impl DbInner {
         }
     }
 
-    async fn replay_wal(&self, wal_iterator: Box<dyn WalIterator>) -> Result<(), SlateDBError> {
-        let mut current_memtable_wal_id = self
-            .state
-            .read()
-            .state()
-            .manifest
-            .value
-            .core
-            .replay_after_wal_id;
+    async fn replay_wal(
+        &self,
+        wal_iterator: Box<dyn WalIterator>,
+    ) -> Result<Option<ReplayedWalCoverage>, SlateDBError> {
         fail_point!(
             Arc::clone(&self.fp_registry),
             "replay-wal-pause",
             self.state.read().state().manifest.value.writer_epoch == 1,
-            |_| -> Result<(), SlateDBError> { Ok(()) }
+            |_| -> Result<Option<ReplayedWalCoverage>, SlateDBError> { Ok(None) }
         );
 
         let replay_options = WalReplayOptions {
@@ -472,6 +475,8 @@ impl DbInner {
         };
 
         let db_state = self.state.read().state().core().clone();
+        let mut current_memtable_wal_id = db_state.replay_after_wal_id;
+        let mut replayed_seq = db_state.last_l0_seq;
         let mut replay_iter = WalReplayIterator::for_wal_iterator(
             wal_iterator,
             &db_state,
@@ -527,6 +532,7 @@ impl DbInner {
             self.maybe_freeze_memtable(current_memtable_wal_id);
             self.maybe_apply_backpressure().await?;
             let replayed_table_last_wal_id = replayed_table.last_wal_id;
+            replayed_seq = replayed_table.last_seq;
             self.replay_memtable(current_memtable_wal_id, replayed_table)?;
             current_memtable_wal_id = replayed_table_last_wal_id;
         }
@@ -538,7 +544,12 @@ impl DbInner {
         self.status_manager
             .report_memtable_segments(collect_touched_segments(&guard.view()));
 
-        Ok(())
+        Ok((current_memtable_wal_id > db_state.replay_after_wal_id
+            && replayed_seq == db_state.last_l0_seq)
+            .then_some(ReplayedWalCoverage {
+                through_wal_id: current_memtable_wal_id,
+                last_l0_seq: db_state.last_l0_seq,
+            }))
     }
 
     #[allow(deprecated)] // `CachedObjectStore` and its options are deprecated.
@@ -3889,6 +3900,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_read_only_reopens_do_not_accumulate_wal_fences() {
+        let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let mut settings = test_db_options(0, 1024, None);
+        settings.flush_interval = None;
+        let path = "/tmp/test_read_only_reopens_do_not_accumulate_wal_fences";
+        let manifest_store = ManifestStore::new(&Path::from(path), object_store.clone());
+
+        let db = Db::builder(path, object_store.clone())
+            .with_settings(settings.clone())
+            .build()
+            .await
+            .unwrap();
+        db.put(b"key", b"value").await.unwrap();
+        db.close().await.unwrap();
+        let persisted_seq = manifest_store
+            .read_latest_manifest()
+            .await
+            .unwrap()
+            .manifest
+            .core
+            .last_l0_seq;
+
+        for _ in 0..3 {
+            let reopened = Db::builder(path, object_store.clone())
+                .with_settings(settings.clone())
+                .build()
+                .await
+                .unwrap();
+            assert_eq!(
+                reopened.get(b"key").await.unwrap(),
+                Some(Bytes::from_static(b"value"))
+            );
+            reopened.close().await.unwrap();
+            let manifest = manifest_store.read_latest_manifest().await.unwrap();
+            let core = &manifest.manifest.core;
+            assert_eq!(core.last_l0_seq, persisted_seq);
+            assert_eq!(core.replay_after_wal_id + 1, core.next_wal_sst_id);
+        }
+    }
+
+    #[tokio::test]
     async fn test_close_with_options_flushes_wal_only() {
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let mut settings = test_db_options(0, 1024, None);
@@ -3916,16 +3968,21 @@ mod tests {
             "expected no flushed memtables in the manifest"
         );
 
-        let reopened = Db::builder(path, object_store)
-            .with_settings(settings)
-            .build()
-            .await
-            .unwrap();
-        assert_eq!(
-            reopened.get(b"test_key").await.unwrap(),
-            Some(Bytes::from_static(b"test_value"))
-        );
-        reopened.close().await.unwrap();
+        for _ in 0..2 {
+            let reopened = Db::builder(path, object_store.clone())
+                .with_settings(settings.clone())
+                .build()
+                .await
+                .unwrap();
+            assert_eq!(
+                reopened.get(b"test_key").await.unwrap(),
+                Some(Bytes::from_static(b"test_value"))
+            );
+            reopened
+                .close_with_options(CloseOptions::default().with_flush_type(None))
+                .await
+                .unwrap();
+        }
     }
 
     #[tokio::test]
