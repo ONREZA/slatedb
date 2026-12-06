@@ -10,11 +10,15 @@ use crate::wal::{WalError, WriterInitResult, WriterManifest};
 use crate::{wal, Settings};
 use async_trait::async_trait;
 use fail_parallel::{fail_point_send, FailPointTx};
+use log::debug;
 use slatedb_common::metrics::MetricsRecorderHelper;
 use std::sync::Arc;
 use std::time::Duration;
 
 use super::store::WalTableStore;
+
+const WAL_FENCE_LIST_THRESHOLD: u64 = 128;
+const WAL_FENCE_LIST_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy)]
 pub(crate) struct SlateDbWalWriterInitOptions {
@@ -73,6 +77,19 @@ impl SlateDbWalWriterInit {
             fp_tx,
         })
     }
+
+    async fn replay_start(&self, replay_after: u64, fence: u64) -> u64 {
+        if fence - replay_after >= WAL_FENCE_LIST_THRESHOLD {
+            let scan = self
+                .table_store
+                .replay_start_after_fences(replay_after, fence);
+            if let Ok(Ok(start)) = tokio::time::timeout(WAL_FENCE_LIST_TIMEOUT, scan).await {
+                return start;
+            }
+            debug!("WAL fence listing unavailable. Use normal WAL replay.");
+        }
+        replay_after + 1
+    }
 }
 
 #[async_trait]
@@ -119,8 +136,10 @@ impl wal::WriterInit for SlateDbWalWriterInit {
                 // older writers would have failed with a stale epoch
                 let replay_after_wal_id = manifest.core().replay_after_wal_id;
                 assert!(empty_wal_id > replay_after_wal_id);
+                // Replay the new fence to preserve the final replay watermark.
+                let replay_start = self.replay_start(replay_after_wal_id, empty_wal_id).await;
                 let replay_iterator = SlateDbWalIterator::range(
-                    replay_after_wal_id + 1,
+                    replay_start,
                     WalIteratorEndBound::Exclusive(empty_wal_id + 1),
                     SlateDbWalIteratorOptions::default(),
                     self.table_store.clone(),
@@ -150,5 +169,164 @@ impl wal::WriterInit for SlateDbWalWriterInit {
                 empty_wal_id += 1;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::CloseOptions;
+    use crate::format::sst::SsTableFormat;
+    use crate::object_store_tag::TableStoreKind;
+    use crate::test_utils::FlakyObjectStore;
+    use crate::{Db, ErrorKind, RowEntry};
+    use bytes::Bytes;
+    use object_store::{memory::InMemory, path::Path, ObjectStore, ObjectStoreExt};
+    use rstest::rstest;
+
+    const DB_PATH: &str = "wal-fence-replay";
+    const FENCES: u64 = 256;
+
+    fn store(backend: Arc<dyn ObjectStore>) -> WalTableStore {
+        WalTableStore::new(
+            backend,
+            SsTableFormat::default(),
+            DB_PATH,
+            TableStoreKind::Main,
+        )
+    }
+
+    async fn open(backend: Arc<dyn ObjectStore>) -> Result<Db, crate::Error> {
+        Db::builder(DB_PATH, backend)
+            .with_settings(Settings {
+                flush_interval: None,
+                compactor_options: None,
+                garbage_collector_options: None,
+                object_store_max_retries: Some(0),
+                ..Settings::default()
+            })
+            .build()
+            .await
+    }
+
+    #[rstest]
+    #[case::only_fences(false)]
+    #[case::durable_data_after_fences(true)]
+    #[tokio::test]
+    async fn writer_replay_skips_long_fence_prefix(#[case] data: bool) {
+        let backend = Arc::new(InMemory::new());
+        let wal_store = store(backend.clone());
+        for id in 1..=FENCES {
+            wal_store.write_wal_fence(id.into()).await.unwrap();
+        }
+        if data {
+            let mut wal = wal_store.table_builder();
+            wal.add(RowEntry::new_value(b"key", b"durable", 1))
+                .await
+                .unwrap();
+            let encoded = wal.build().await.unwrap();
+            wal_store
+                .write_sst((FENCES + 1).into(), &encoded)
+                .await
+                .unwrap();
+        }
+        let observed = Arc::new(FlakyObjectStore::new(backend, 0));
+        let db = open(observed.clone()).await.unwrap();
+
+        assert_eq!(observed.list_with_offset_attempts(), 1);
+        // The WAL ID probes and required replay must use far fewer HEADs than the fence count.
+        assert!(observed.head_attempts() < 64);
+        if data {
+            assert_eq!(
+                db.get(b"key").await.unwrap(),
+                Some(Bytes::from_static(b"durable"))
+            );
+        } else {
+            let coverage = db.inner.replayed_wal_coverage.get().unwrap();
+            assert_eq!(coverage.through_wal_id, FENCES + 1);
+        }
+        db.close_with_options(CloseOptions::default().with_flush_type(None))
+            .await
+            .unwrap();
+    }
+
+    #[rstest]
+    #[case::missing(false)]
+    #[case::malformed(true)]
+    #[tokio::test]
+    async fn writer_replay_reports_invalid_wal_after_fences(#[case] malformed: bool) {
+        const BAD_ID: u64 = 31;
+        let backend = Arc::new(InMemory::new());
+        let wal_store = store(backend.clone());
+        for id in (1..=FENCES).filter(|id| *id != BAD_ID) {
+            wal_store.write_wal_fence(id.into()).await.unwrap();
+        }
+        if malformed {
+            backend
+                .put(
+                    &Path::from(format!("{DB_PATH}/wal/{BAD_ID:020}.sst")),
+                    Bytes::from_static(&[0xff; 16]).into(),
+                )
+                .await
+                .unwrap();
+        }
+        let observed = Arc::new(FlakyObjectStore::new(backend, 0));
+        let error = open(observed.clone()).await.err().unwrap();
+        assert_eq!(observed.list_with_offset_attempts(), 1);
+        assert_eq!(error.kind(), ErrorKind::Data);
+        if malformed {
+            assert!(observed.get_range_attempts() > 0);
+        } else {
+            assert!(error.to_string().contains("wal truncated at wal file `31`"));
+        }
+    }
+
+    #[tokio::test]
+    async fn short_writer_replay_does_not_list_fences() {
+        let backend = Arc::new(InMemory::new());
+        store(backend.clone())
+            .write_wal_fence(1.into())
+            .await
+            .unwrap();
+        let observed = Arc::new(FlakyObjectStore::new(backend, 0));
+        let db = open(observed.clone()).await.unwrap();
+        assert_eq!(observed.list_with_offset_attempts(), 0);
+        db.close().await.unwrap();
+    }
+
+    #[rstest]
+    #[case::list_error(true)]
+    #[case::ambiguous_list_entry(false)]
+    #[tokio::test]
+    async fn writer_replay_uses_normal_reads_when_fences_are_unproven(#[case] list_error: bool) {
+        let backend = Arc::new(InMemory::new());
+        let wal_store = store(backend.clone());
+        for id in 1..=FENCES {
+            wal_store.write_wal_fence(id.into()).await.unwrap();
+        }
+        if !list_error {
+            backend
+                .put(
+                    &Path::from(format!("{DB_PATH}/wal/{:020}.sst.alias", 1)),
+                    Bytes::new().into(),
+                )
+                .await
+                .unwrap();
+        }
+        let observed = FlakyObjectStore::new(backend, 0);
+        let observed = Arc::new(if list_error {
+            observed.with_list_with_offset_failures(1, 8)
+        } else {
+            observed
+        });
+        let db = open(observed.clone()).await.unwrap();
+
+        assert_eq!(observed.list_with_offset_attempts(), 1);
+        assert!(observed.head_attempts() > FENCES as usize);
+        assert_eq!(
+            db.inner.replayed_wal_coverage.get().unwrap().through_wal_id,
+            FENCES + 1
+        );
+        db.close().await.unwrap();
     }
 }

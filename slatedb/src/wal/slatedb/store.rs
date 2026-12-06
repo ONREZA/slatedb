@@ -350,6 +350,33 @@ impl WalTableStore {
         Ok(wal_list)
     }
 
+    /// Find a contiguous prefix of immutable zero-byte WALs before the new fence.
+    pub(crate) async fn replay_start_after_fences(
+        &self,
+        replay_after: u64,
+        fence: u64,
+    ) -> Result<u64, SlateDBError> {
+        let first = replay_after + 1;
+        let mut next = first;
+        let mut previous = replay_after;
+        let prefix = self.path_resolver.wal_path();
+        let offset = self.path(replay_after.into());
+        let mut files = self.object_store.list_with_offset(Some(&prefix), &offset);
+        while let Some(file) = files.next().await.transpose()? {
+            let Ok(Some(id)) = self.path_resolver.parse_wal_file_id(&file.location) else {
+                return Ok(first);
+            };
+            if id.value() <= previous || file.location != self.path(id) {
+                return Ok(first);
+            }
+            previous = id.value();
+            if next < fence && previous == next && file.size == 0 {
+                next += 1;
+            }
+        }
+        Ok(next)
+    }
+
     pub(crate) async fn delete_sst(&self, wal_id: WalFileId) -> Result<(), SlateDBError> {
         let path = self.path(wal_id);
         debug!("deleting WAL SST [path={}]", path);
