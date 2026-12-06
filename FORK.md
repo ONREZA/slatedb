@@ -1,12 +1,14 @@
 # ONREZA SlateDB fork
 
-This fork carries four source changes on SlateDB v0.18.1, commit
+This fork is based on SlateDB v0.18.1, commit
 `7351512d73244c6254a0349b3d1a88e5a3420eb5`:
 
 - Make YAML settings optional through `config-yaml`. Default features retain YAML support.
 - Release native tasks and owned resources when database setup or recovery fails.
 - Retry object-store read conflicts within existing retry limits. Preserve terminal errors.
 - Add manifest fencing and bounded SST collection for retired databases.
+- Reduce WAL probes for short tails and replay reads for long runs of empty fences.
+- Skip a redundant compactor startup write and advance replay coverage on clean close.
 
 Retired collection requires caller-proven writer quiescence and a complete set of protected roots.
 LIST results stream without full buffering, so authorization is checked between objects.
@@ -18,7 +20,7 @@ A patch for a published crate manifest is unnecessary in this source workspace.
 
 ## Use with Cargo
 
-Pin a reviewed commit from `fix/onreza-storage` in the application manifest:
+Pin a reviewed commit from `main` in the application manifest:
 
 ```toml
 [patch.crates-io]
