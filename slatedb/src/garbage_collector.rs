@@ -23,7 +23,7 @@ use crate::garbage_collector::stats::GcStats;
 use crate::manifest::store::{ManifestStore, StoredManifest};
 use crate::manifest::Manifest;
 use crate::tablestore::TableStore;
-use crate::utils::WatchableOnceCell;
+use crate::utils::{WatchableOnceCell, WatchableOnceCellReader};
 use crate::wal::slatedb::gc::{SlateDbWalGc, WalGcMode};
 use crate::wal::slatedb::store::WalTableStore;
 use async_trait::async_trait;
@@ -41,6 +41,7 @@ use slatedb_txn_obj::{DirtyObject, SimpleTransactionalObject, TransactionalObjec
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::runtime::Handle;
+use tokio::sync::watch;
 use tracing::instrument;
 use wal_gc::WalGcTask;
 
@@ -103,12 +104,19 @@ pub struct GarbageCollector {
     stats: Arc<GcStats>,
     system_clock: Arc<dyn SystemClock>,
     task_executor: Arc<MessageHandlerExecutor>,
+    recovery: Option<RecoveryGate>,
     manifest_gc_task: Option<ManifestGcTask>,
     wal_gc_task: Option<WalGcTask>,
     wal_fence_gc_task: Option<WalGcTask>,
     compacted_gc_task: Option<CompactedGcTask>,
     compactions_gc_task: Option<CompactionsGcTask>,
     detach_gc_task: Option<DetachGcTask>,
+}
+
+#[derive(Clone)]
+struct RecoveryGate {
+    finished: watch::Receiver<bool>,
+    closed: WatchableOnceCellReader<Result<(), SlateDBError>>,
 }
 
 #[async_trait]
@@ -157,6 +165,17 @@ impl MessageHandler<GcMessage> for GarbageCollector {
     }
 
     async fn handle(&mut self, message: GcMessage) -> Result<(), SlateDBError> {
+        if let Some(recovery) = &mut self.recovery {
+            let recovered = tokio::select! {
+                biased;
+                _ = recovery.closed.await_value() => false,
+                result = recovery.finished.wait_for(|done| *done) => result.is_ok(),
+            };
+            if !recovered {
+                return Ok(());
+            }
+            self.recovery = None;
+        }
         match message {
             GcMessage::Manifest => {
                 let task = self
@@ -325,6 +344,7 @@ impl GarbageCollector {
             stats,
             system_clock,
             task_executor,
+            recovery: None,
             manifest_gc_task,
             wal_gc_task,
             wal_fence_gc_task,
@@ -332,6 +352,15 @@ impl GarbageCollector {
             compactions_gc_task,
             detach_gc_task,
         }
+    }
+
+    pub(crate) fn after_recovery(
+        mut self,
+        finished: watch::Receiver<bool>,
+        closed: WatchableOnceCellReader<Result<(), SlateDBError>>,
+    ) -> Self {
+        self.recovery = Some(RecoveryGate { finished, closed });
+        self
     }
 
     /// Starts the garbage collector. This method runs the recurring garbage
@@ -483,6 +512,7 @@ mod tests {
     use crate::config::{GarbageCollectorDirectoryOptions, GarbageCollectorOptions};
     use crate::error::SlateDBError;
     use crate::paths::PathResolver;
+    use crate::test_utils::RecordingObjectStore;
     use crate::types::RowEntry;
     use slatedb_common::clock::DefaultSystemClock;
     use slatedb_common::metrics::{
@@ -512,6 +542,55 @@ mod tests {
                 .filter(|metadata| self.allowed_locations.contains(&metadata.location))
                 .collect()
         }
+    }
+
+    enum RecoveryOutcome {
+        Finished,
+        Closed,
+        Abandoned,
+    }
+
+    #[rstest::rstest]
+    #[case(RecoveryOutcome::Finished)]
+    #[case(RecoveryOutcome::Closed)]
+    #[case(RecoveryOutcome::Abandoned)]
+    #[tokio::test]
+    async fn test_first_gc_pass_waits_for_recovery(#[case] outcome: RecoveryOutcome) {
+        let path = Path::from("gc-after-recovery");
+        let store = Arc::new(RecordingObjectStore::new(Arc::new(
+            object_store::memory::InMemory::new(),
+        )));
+        StoredManifest::create_new_db(
+            Arc::new(ManifestStore::new(&path, store.clone())),
+            ManifestCore::new(),
+            Arc::new(DefaultSystemClock::new()),
+        )
+        .await
+        .unwrap();
+        store.clear();
+
+        let closed = WatchableOnceCell::new();
+        let (start, recovery) = watch::channel(false);
+        let mut gc = GarbageCollectorBuilder::new(path, store.clone())
+            .build()
+            .after_recovery(recovery, closed.reader());
+        let mut tick = std::pin::pin!(gc.handle(GcMessage::Manifest));
+        assert!(futures::poll!(&mut tick).is_pending());
+        assert!(store.get_kinds(false).is_empty());
+
+        match outcome {
+            RecoveryOutcome::Finished => start.send(true).unwrap(),
+            RecoveryOutcome::Closed => assert!(closed.write(Err(SlateDBError::Fenced))),
+            RecoveryOutcome::Abandoned => drop(start),
+        }
+        tokio::time::timeout(Duration::from_secs(5), tick)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            store.get_kinds(false).is_empty(),
+            !matches!(outcome, RecoveryOutcome::Finished),
+        );
     }
 
     #[tokio::test]

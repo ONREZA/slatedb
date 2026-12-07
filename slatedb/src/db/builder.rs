@@ -113,6 +113,7 @@ use object_store::path::Path;
 use object_store::ObjectStore;
 use rand::Rng;
 use tokio::runtime::Handle;
+use tokio::sync::watch;
 
 use crate::admin::Admin;
 use crate::batch_write::WriteBatchEventHandler;
@@ -846,7 +847,7 @@ impl<P: Into<Path>> DbBuilder<P> {
                 })
         });
 
-        if let Some(mut gc_builder) = gc_builder {
+        let gc_start = if let Some(mut gc_builder) = gc_builder {
             gc_builder.options.metric_level = gc_builder
                 .options
                 .metric_level
@@ -874,6 +875,8 @@ impl<P: Into<Path>> DbBuilder<P> {
                 self.fp_registry.clone(),
                 TableStoreKind::GC,
             ));
+            // Let WAL recovery use object storage before the first GC pass.
+            let (gc_start, recovery) = watch::channel(false);
             let gc = gc_builder
                 .with_system_clock(system_clock.clone())
                 .with_metrics_recorder(metrics_recorder.clone())
@@ -884,12 +887,16 @@ impl<P: Into<Path>> DbBuilder<P> {
                     manifest_store.clone(),
                     compactions_store.clone(),
                     gc_object_store,
-                );
+                )
+                .after_recovery(recovery, inner.status_manager.result_reader());
             // Garbage collector only uses tickers, so pass in a dummy rx channel
             let (_, rx) = async_channel::unbounded();
             let gc_handle = self.gc_runtime.as_ref().unwrap_or(&tokio_handle);
             task_executor.add_handler(GC_TASK_NAME.to_string(), Box::new(gc), rx, gc_handle)?;
-        }
+            Some(gc_start)
+        } else {
+            None
+        };
 
         // Start the memtable flusher before WAL replay so that
         // replayed immutable memtables can be flushed concurrently.
@@ -926,6 +933,7 @@ impl<P: Into<Path>> DbBuilder<P> {
         }
         .await;
         if let Err(error) = recovery {
+            drop(gc_start);
             inner.status_manager.write_result(Err(error.clone()));
             let db = Db {
                 inner,
@@ -935,6 +943,9 @@ impl<P: Into<Path>> DbBuilder<P> {
                 .close_with_options(crate::config::CloseOptions::default().with_flush_type(None))
                 .await;
             return Err(error.into());
+        }
+        if let Some(gc_start) = gc_start {
+            let _ = gc_start.send(true);
         }
 
         // Create and return the Db instance
