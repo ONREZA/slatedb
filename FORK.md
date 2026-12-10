@@ -1,7 +1,7 @@
 # ONREZA SlateDB fork
 
-This fork is based on SlateDB v0.18.1, commit
-`7351512d73244c6254a0349b3d1a88e5a3420eb5`:
+This fork tracks SlateDB upstream `main` at
+`b44a85cc22bf225d88758d58f38b81c1eead94b6`, with crate version 0.18.1:
 
 - Make YAML settings optional through `config-yaml`. Default features retain YAML support.
 - Release native tasks and owned resources when database setup or recovery fails.

@@ -81,7 +81,7 @@ impl Admin {
             }
         };
         check()?;
-        let store = self.retrying_store(crate::utils::ObjectStoreType::Main);
+        let store = &self.retrying_main_object_store;
         // The retry wrapper buffers LIST results; stream here and retry failed chunks at the caller.
         let mut listing = match options.after {
             Some(after) => self.main_object_store.list_with_offset(Some(&dir), after),
